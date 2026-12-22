@@ -126,21 +126,34 @@ comp_stop() {
 # For docker compose 2.0 and onwards you can use `--wait` and `--wait-timeout`
 # In order to not break backwards compatibility we use our own
 # logic to check if the containers started by a composition are healthy
+#
+# The composition is healthy when at least one container is running and every
+# container is either running (and healthy, if it has a health check) or has
+# exited with code 0, which is what a completed one-shot service looks like.
 wait_healthy() {
     local project_name="$1"
     local manifests_dir="$2"
     local timeout="$WAIT_TIMEOUT"
     local states
+    # Prints "exited:<exit code>" or "<status>:<health>" for each container.
+    # 'ps --all' also lists leftovers from 'docker compose run', which are not
+    # part of the composition and must not affect the result.
+    local format='{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}}one-off'
+    format="$format"'{{else if eq .State.Status "exited"}}exited:{{.State.ExitCode}}'
+    format="$format"'{{else}}{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}no_check{{end}}{{end}}'
 
     while [ "$timeout" -gt 0 ]; do
+        # Without --all, Docker Compose v2 leaves out containers that exited.
+        # Docker Compose older than 1.24 has no --all, but always lists them.
         local container_ids=$(
-            cd "$manifests_dir" \
-                                && $DOCKER_COMPOSE_CMD --project-name "$project_name" ps --quiet
+            cd "$manifests_dir" || exit
+            $DOCKER_COMPOSE_CMD --project-name "$project_name" ps --all --quiet 2> /dev/null \
+                || $DOCKER_COMPOSE_CMD --project-name "$project_name" ps --quiet
         )
         if [ -n "$container_ids" ]; then
-            states=$($DOCKER_CMD inspect --format '{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}no_check{{end}}' $container_ids 2> /dev/null)
-            local not_ready_count=$(echo "$states" | grep -v -E "^running:(healthy|no_check)$" | wc -l)
-            if [ "$not_ready_count" -eq 0 ]; then
+            states=$($DOCKER_CMD inspect --format "$format" $container_ids 2> /dev/null)
+            local not_ready_count=$(echo "$states" | grep -v -E "^(running:(healthy|no_check)|exited:0|one-off)$" | wc -l)
+            if [ "$not_ready_count" -eq 0 ] && echo "$states" | grep -q "^running:"; then
                 return 0
             fi
         fi
