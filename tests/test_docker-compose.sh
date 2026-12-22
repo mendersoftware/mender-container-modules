@@ -78,8 +78,15 @@ cleanup_file_tree() {
     rm -rf "${WORKDIR}/manifests"
 }
 
+# Sets the containers the mocks below know about, one per argument, as the
+# states reported by the 'docker inspect' call in wait_healthy().
+set_container_states() {
+    printf '%s\n' "$@" > "${WORKDIR}/bin/container-states"
+}
+
 prepare_docker_mock() {
     mkdir "${WORKDIR}/bin"
+    set_container_states "running:no_check" "running:no_check"
 
     # Mock docker-compose that always succeeds and just logs what it was called
     # with. We are just not interested in the discovery process.
@@ -90,9 +97,13 @@ case "\$1" in
         exit 0
         ;;
      --project-name)
-        if [ "\$3" = "ps" ] && [ "\$4" = "--quiet" ]; then
-            echo "fake-container-id-1"
-            echo "fake-container-id-2"
+        if [ "\$3" = "ps" ]; then
+            # Like the real command, only list exited containers with --all
+            case " \$* " in
+                *" --all "*) skip='^\$' ;;
+                *) skip='^exited:' ;;
+            esac
+            awk -v skip="\$skip" '\$0 !~ skip { print "fake-container-id-" NR }' "${WORKDIR}/bin/container-states"
             exit 0
         fi
         ;;
@@ -122,7 +133,7 @@ case "\$1" in
      inspect)
         shift 3
         for container_id in "\$@"; do
-            echo "running:no_check"
+            sed -n "\${container_id##*-}p" "${WORKDIR}/bin/container-states"
         done
         exit 0
         ;;
@@ -739,7 +750,7 @@ case "\$1" in
         exit 0
         ;;
      --project-name)
-        if [ "\$3" = "ps" ] && [ "\$4" = "--quiet" ]; then
+        if [ "\$3" = "ps" ]; then
             echo "fake-container-id-1"
             echo "fake-container-id-2"
             exit 0
@@ -1152,7 +1163,7 @@ test_wait_healthy_timeout() {
     prepare_docker_mock
 
     # Override the inspect state to return containers stuck in starting state
-    sed -i 's/echo "running:no_check"/echo "running:starting"/' "${WORKDIR}/bin/docker"
+    set_container_states "running:starting" "running:starting"
 
     "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
@@ -1178,7 +1189,7 @@ test_wait_healthy_unhealthy() {
     prepare_docker_mock
 
     # Override the inspect state to return unhealthy containers
-    sed -i 's/echo "running:no_check"/echo "running:unhealthy"/' "${WORKDIR}/bin/docker"
+    set_container_states "running:unhealthy" "running:unhealthy"
 
     "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
@@ -1203,8 +1214,8 @@ test_wait_healthy_exited() {
     prepare_expected_file_tree
     prepare_docker_mock
 
-    # Override the inspect state to return exited container
-    sed -i 's/echo "running:no_check"/echo "exited:no_check"/' "${WORKDIR}/bin/docker"
+    # One service keeps running, the other one died
+    set_container_states "running:no_check" "exited:1"
 
     "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
@@ -1221,6 +1232,78 @@ test_wait_healthy_exited() {
     return 0
 }
 tests+=(test_wait_healthy_exited)
+
+test_wait_healthy_one_shot() {
+    local rc=0
+
+    prepare_config
+    prepare_expected_file_tree
+    prepare_docker_mock
+
+    # A one-shot service that completed successfully next to a running one
+    set_container_states "running:no_check" "exited:0"
+
+    "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "ArtifactInstall failed (exit code $rc) with a completed one-shot service, logs follow:"
+        cat "${WORKDIR}/docker-compose.log"
+        return $rc
+    fi
+
+    return 0
+}
+tests+=(test_wait_healthy_one_shot)
+
+test_wait_healthy_nothing_running() {
+    local rc=0
+
+    prepare_config
+    prepare_expected_file_tree
+    prepare_docker_mock
+
+    # Nothing is left running, even though nothing reported a failure
+    set_container_states "exited:0" "exited:0"
+
+    "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
+    if [ $rc -eq 0 ]; then
+        echo "ArtifactInstall should have failed with no container running"
+        return 1
+    fi
+
+    if ! grep -q "Timeout reached" "${WORKDIR}/docker-compose.log"; then
+        echo "Expected timeout error message not found in logs"
+        cat "${WORKDIR}/docker-compose.log"
+        return 1
+    fi
+
+    return 0
+}
+tests+=(test_wait_healthy_nothing_running)
+
+test_wait_healthy_no_ps_all() {
+    local rc=0
+
+    prepare_config
+    prepare_expected_file_tree
+    prepare_docker_mock
+
+    # Docker Compose older than 1.24 doesn't support 'ps --all'
+    sed -i "s/skip='^\\$'/exit 1/" "${WORKDIR}/bin/docker-compose"
+    if "${WORKDIR}/bin/docker-compose" --project-name test-comp ps --all --quiet; then
+        echo "The docker-compose mock should have rejected 'ps --all'"
+        return 1
+    fi
+
+    "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "ArtifactInstall failed (exit code $rc) without 'ps --all' support, logs follow:"
+        cat "${WORKDIR}/docker-compose.log"
+        return $rc
+    fi
+
+    return 0
+}
+tests+=(test_wait_healthy_no_ps_all)
 
 # Helpers for the rollback safety tests below
 prepare_docker_mock_ref_ids_crash() {
@@ -1258,7 +1341,7 @@ case "\$1" in
         exit 0
         ;;
      --project-name)
-        if [ "\$3" = "ps" ] && [ "\$4" = "--quiet" ]; then
+        if [ "\$3" = "ps" ]; then
             echo "fake-container-id-1"
             exit 0
         fi
