@@ -1196,15 +1196,38 @@ test_wait_healthy_unhealthy() {
 }
 tests+=(test_wait_healthy_unhealthy)
 
+# $1 -- state of the exited container, e.g. 'exited(1):no_check'
+prepare_docker_mock_one_exited() {
+    prepare_docker_mock
+
+    # One container runs, the other has exited, and like the real
+    # 'docker compose ps' only '--all' lists the exited one
+    sed -i 's/echo "running:no_check"/if [ "$container_id" = "fake-container-id-2" ]; then echo "'"$1"'"; else echo "running:no_check"; fi/' "${WORKDIR}/bin/docker"
+    cat << EOF > "${WORKDIR}/bin/docker-compose"
+#!/bin/bash
+case "\$1" in
+     --version|version)
+        exit 0
+        ;;
+     --project-name)
+        if [ "\$3" = "ps" ] && [ "\$4" = "--quiet" ]; then
+            echo "fake-container-id-1"
+            [ "\$5" = "--all" ] && echo "fake-container-id-2"
+            exit 0
+        fi
+        ;;
+esac
+echo "\$(basename \$0) \$@" >> "$CMDLINE_LOGGER_LOG_FILE"
+exit 0
+EOF
+}
+
 test_wait_healthy_exited() {
     local rc=0
 
     prepare_config
     prepare_expected_file_tree
-    prepare_docker_mock
-
-    # Override the inspect state to return exited container
-    sed -i 's/echo "running:no_check"/echo "exited:no_check"/' "${WORKDIR}/bin/docker"
+    prepare_docker_mock_one_exited 'exited(1):no_check'
 
     "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
@@ -1221,6 +1244,24 @@ test_wait_healthy_exited() {
     return 0
 }
 tests+=(test_wait_healthy_exited)
+
+test_wait_healthy_exited_successfully() {
+    local rc=0
+
+    prepare_config
+    prepare_expected_file_tree
+    prepare_docker_mock_one_exited 'exited(0):no_check'
+
+    "${SRCDIR}/docker-compose" ArtifactInstall "${WORKDIR}/artifact-file-tree" > "${WORKDIR}/docker-compose.log" 2>&1 || rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "ArtifactInstall failed with a successfully exited one-shot container, logs follow:"
+        cat "${WORKDIR}/docker-compose.log"
+        return 1
+    fi
+
+    return 0
+}
+tests+=(test_wait_healthy_exited_successfully)
 
 # Helpers for the rollback safety tests below
 prepare_docker_mock_ref_ids_crash() {

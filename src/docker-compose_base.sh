@@ -135,11 +135,12 @@ wait_healthy() {
     while [ "$timeout" -gt 0 ]; do
         local container_ids=$(
             cd "$manifests_dir" \
-                                && $DOCKER_COMPOSE_CMD --project-name "$project_name" ps --quiet
+                                && $DOCKER_COMPOSE_CMD --project-name "$project_name" ps --quiet --all
         )
         if [ -n "$container_ids" ]; then
-            states=$($DOCKER_CMD inspect --format '{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}no_check{{end}}' $container_ids 2> /dev/null)
-            local not_ready_count=$(echo "$states" | grep -v -E "^running:(healthy|no_check)$" | wc -l)
+            states=$($DOCKER_CMD inspect --format '{{.State.Status}}{{if eq .State.Status "exited"}}({{.State.ExitCode}}){{end}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}no_check{{end}}' $container_ids 2> /dev/null)
+            # Healthy running containers and one-shot services (e.g. init jobs) exiting with 0 are fine
+            local not_ready_count=$(echo "$states" | grep -v -E "^(running:(healthy|no_check)|exited\(0\):.*)$" | wc -l)
             if [ "$not_ready_count" -eq 0 ]; then
                 return 0
             fi
